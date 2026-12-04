@@ -10,7 +10,7 @@ Problema: multiple-choice knapsack (Sinha y Zoltners, 1979)
 Metodo:
   1. Heuristica constructiva greedy (eficiencia incremental, Sinha y Zoltners)
   2. Algoritmo genetico (metaheuristica principal), inicializado con la solucion greedy
-  3. MILP exacto como referencia para validar la calidad del AG en Revenue y Volume
+  3. Metodo exacto para validar el AG: MILP en Revenue y Volume, Dinkelbach en Value Share
 
 Uso:
   python optimizador_portafolio.py resultados_optimizacion.csv --wpi_max 0.05 --objetivo revenue
@@ -83,15 +83,48 @@ def preparar_escenarios(df: pd.DataFrame) -> tuple[list[pd.DataFrame], dict]:
     return grupos, base
 
 
+def filtrar_grupos(grupos, wpi_grupo_max=None, escenario_fijo=None):
+    """Restricciones por grupo, aplicadas quitando los escenarios no permitidos.
+      wpi_grupo_max: {nombre_grupo: WPI maximo del grupo en fraccion}
+      escenario_fijo: {nombre_grupo: valor de la columna escenario}
+    Agrega la columna pos con la posicion original del escenario en su grupo.
+    Regresa la lista filtrada y la lista de grupos que quedaron sin escenarios."""
+    wpi_grupo_max = wpi_grupo_max or {}
+    escenario_fijo = escenario_fijo or {}
+    nuevos, vacios = [], []
+    for g in grupos:
+        nombre = g["grupo"].iloc[0]
+        g = g.assign(pos=np.arange(len(g)))
+        if nombre in escenario_fijo:
+            g = g[g[COL_ESC].astype(str) == str(escenario_fijo[nombre])]
+        if nombre in wpi_grupo_max:
+            wpi_g = np.where(g["RB"] > 0, g["DELTA"] / g["RB"].where(g["RB"] > 0, 1), 0.0)
+            g = g[wpi_g <= wpi_grupo_max[nombre] + 1e-12]
+        if len(g) == 0:
+            vacios.append(nombre)
+        nuevos.append(g.reset_index(drop=True))
+    return nuevos, vacios
+
+
 # ----------------------------------------------------------------------------
 # 2. Evaluacion de un portafolio (vector de 22 indices, uno por grupo)
 # ----------------------------------------------------------------------------
 class Evaluador:
-    def __init__(self, grupos, base, wpi_max, wpi_min=None):
+    """Restricciones globales opcionales, todas frente al caso base:
+      vol_min: cambio minimo de Volume, ej. -0.02 = no perder mas de 2%
+      rev_min: cambio minimo de Revenue, ej. 0.01 = ganar al menos 1%
+      vs_min:  cambio minimo de Value Share en fraccion, ej. 0.0005 = +0.05 pp
+    """
+
+    def __init__(self, grupos, base, wpi_max, wpi_min=None,
+                 vol_min=None, rev_min=None, vs_min=None):
         self.grupos = grupos
         self.base = base
         self.wpi_max = wpi_max
         self.wpi_min = wpi_min
+        self.vol_min = vol_min
+        self.rev_min = rev_min
+        self.vs_min = vs_min
         # Arreglos numpy por grupo para evaluar rapido
         self.R = [g["R"].to_numpy() for g in grupos]
         self.Q = [g["Q"].to_numpy() for g in grupos]
@@ -108,10 +141,25 @@ class Evaluador:
         return {"Revenue": R, "Volume": Q, "ValueShare": vs, "WPI": wpi}
 
     def violacion(self, wpi):
+        """Violacion solo de los limites de WPI."""
         v = max(0.0, wpi - self.wpi_max)
         if self.wpi_min is not None:
             v += max(0.0, self.wpi_min - wpi)
         return v
+
+    def violacion_total(self, ind):
+        """Violacion de todas las restricciones, en escala relativa al caso base."""
+        v = self.violacion(ind["WPI"])
+        if self.vol_min is not None:
+            v += max(0.0, (1 + self.vol_min) - ind["Volume"] / self.base["Q"])
+        if self.rev_min is not None:
+            v += max(0.0, (1 + self.rev_min) - ind["Revenue"] / self.base["R"])
+        if self.vs_min is not None:
+            v += max(0.0, (self.base["VS"] + self.vs_min - ind["ValueShare"]) / self.base["VS"])
+        return v
+
+    def factible(self, sol):
+        return self.violacion_total(self.indicadores(sol)) <= 1e-12
 
     def fitness(self, sol, objetivo):
         ind = self.indicadores(sol)
@@ -119,7 +167,7 @@ class Evaluador:
         # Se normaliza contra el caso base para que la penalizacion sea comparable
         ref = {"Revenue": self.base["R"], "Volume": self.base["Q"], "ValueShare": self.base["VS"]}[clave]
         valor = ind[clave] / ref
-        penal = 1000.0 * self.violacion(ind["WPI"])  # penalizacion fuerte por infactibilidad
+        penal = 1000.0 * self.violacion_total(ind)  # penalizacion fuerte por infactibilidad
         return valor - penal, ind
 
 
@@ -227,17 +275,68 @@ def algoritmo_genetico(
     return list(mejor), historial
 
 
+def busqueda_local(ev: Evaluador, objetivo: str, sol, max_pasadas=50):
+    """Mejora 1-opt: para cada grupo prueba todos sus escenarios dejando fijos los
+    demas y aplica el mejor cambio. Repite hasta que ningun cambio mejora."""
+    sol = list(sol)
+    clave = {"revenue": "Revenue", "volume": "Volume", "valueshare": "ValueShare"}[objetivo]
+    b = ev.base
+    ref = {"Revenue": b["R"], "Volume": b["Q"], "ValueShare": b["VS"]}[clave]
+
+    def fit_vec(R, Q, M, D):
+        wpi = D / b["RBASE_WPI"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            vs = np.where(M > 0, R / M, np.nan)
+        val = {"Revenue": R, "Volume": Q, "ValueShare": vs}[clave] / ref
+        v = np.maximum(0, wpi - ev.wpi_max)
+        if ev.wpi_min is not None:
+            v += np.maximum(0, ev.wpi_min - wpi)
+        if ev.vol_min is not None:
+            v += np.maximum(0, (1 + ev.vol_min) - Q / b["Q"])
+        if ev.rev_min is not None:
+            v += np.maximum(0, (1 + ev.rev_min) - R / b["R"])
+        if ev.vs_min is not None:
+            v += np.maximum(0, (b["VS"] + ev.vs_min - vs) / b["VS"])
+        return np.nan_to_num(val - 1000.0 * v, nan=-np.inf)
+
+    for _ in range(max_pasadas):
+        R = R0 + sum(ev.R[g][s] for g, s in enumerate(sol))
+        Q = Q0 + sum(ev.Q[g][s] for g, s in enumerate(sol))
+        M = M0 + sum(ev.M[g][s] for g, s in enumerate(sol))
+        D = sum(ev.D[g][s] for g, s in enumerate(sol))
+        actual = fit_vec(np.array([R]), np.array([Q]), np.array([M]), np.array([D]))[0]
+        mejor = (0.0, None, None)
+        for g in range(len(sol)):
+            s0 = sol[g]
+            f = fit_vec(R - ev.R[g][s0] + ev.R[g], Q - ev.Q[g][s0] + ev.Q[g],
+                        M - ev.M[g][s0] + ev.M[g], D - ev.D[g][s0] + ev.D[g])
+            k = int(np.argmax(f))
+            if f[k] - actual > mejor[0] + 1e-12:
+                mejor = (f[k] - actual, g, k)
+        if mejor[1] is None:
+            break
+        sol[mejor[1]] = mejor[2]
+    return sol
+
+
+def resolver(ev: Evaluador, objetivo: str, semilla=42):
+    """Metodo completo: greedy -> algoritmo genetico -> busqueda local."""
+    s_g = greedy(ev, objetivo)
+    s_ag, hist = algoritmo_genetico(ev, objetivo, semilla=semilla, sol_inicial=s_g)
+    s_bl = busqueda_local(ev, objetivo, s_ag)
+    if ev.fitness(s_bl, objetivo)[0] >= ev.fitness(s_ag, objetivo)[0]:
+        s_ag = s_bl
+    return s_g, s_ag, hist
+
+
 # ----------------------------------------------------------------------------
-# 5. Referencia exacta con MILP (solo objetivos lineales: Revenue y Volume)
+# 5. Referencia exacta: MILP para Revenue y Volume, Dinkelbach para Value Share
 # ----------------------------------------------------------------------------
-def milp_exacto(ev: Evaluador, objetivo: str):
-    """Resuelve el MCKP exacto con scipy.optimize.milp (solver HiGHS)."""
-    if objetivo == "valueshare":
-        return None  # cociente de sumas, se compara solo contra el AG
+def _milp_lineal(ev: Evaluador, coef):
+    """Maximiza sum coef[g][s] x[g,s] con todas las restricciones del Evaluador."""
     from scipy.optimize import milp, LinearConstraint, Bounds
     from scipy.sparse import lil_matrix
 
-    coef = ev.R if objetivo == "revenue" else ev.Q
     G = len(ev.grupos)
     offs = np.cumsum([0] + ev.n)
     N = offs[-1]
@@ -250,6 +349,18 @@ def milp_exacto(ev: Evaluador, objetivo: str):
     restr = [LinearConstraint(A.tocsr(), 1, 1)]  # un escenario por grupo
     lo = -np.inf if ev.wpi_min is None else ev.wpi_min * ev.base["RBASE_WPI"]
     restr.append(LinearConstraint(d.reshape(1, -1), lo, ev.wpi_max * ev.base["RBASE_WPI"]))
+    b = ev.base
+    if ev.vol_min is not None:
+        restr.append(LinearConstraint(np.concatenate(ev.Q).reshape(1, -1),
+                                      (1 + ev.vol_min) * b["Q"] - Q0, np.inf))
+    if ev.rev_min is not None:
+        restr.append(LinearConstraint(np.concatenate(ev.R).reshape(1, -1),
+                                      (1 + ev.rev_min) * b["R"] - R0, np.inf))
+    if ev.vs_min is not None:
+        # R / M >= v  es lineal:  sum (R - v M) x >= -(R0 - v M0)
+        v = b["VS"] + ev.vs_min
+        coef_vs = np.concatenate(ev.R) - v * np.concatenate(ev.M)
+        restr.append(LinearConstraint(coef_vs.reshape(1, -1), -(R0 - v * M0), np.inf))
 
     res = milp(c, constraints=restr, integrality=np.ones(N), bounds=Bounds(0, 1),
                options={"mip_rel_gap": 1e-9})
@@ -257,6 +368,32 @@ def milp_exacto(ev: Evaluador, objetivo: str):
         return None
     x = res.x.round().astype(int)
     return [int(np.argmax(x[offs[g]:offs[g + 1]])) for g in range(G)]
+
+
+def milp_exacto(ev: Evaluador, objetivo: str, max_iter=30):
+    """Solucion exacta con scipy.optimize.milp (solver HiGHS).
+    Revenue y Volume: un solo MILP.
+    Value Share: metodo de Dinkelbach para programacion fraccional. Se resuelve
+    max (R - lam M) y se actualiza lam = R/M hasta que el optimo es cero."""
+    if objetivo in ("revenue", "volume"):
+        return _milp_lineal(ev, ev.R if objetivo == "revenue" else ev.Q)
+
+    sol = _milp_lineal(ev, ev.R)  # punto de partida factible
+    if sol is None:
+        return None
+    for _ in range(max_iter):
+        ind = ev.indicadores(sol)
+        lam = ind["ValueShare"]
+        coef = [ev.R[g] - lam * ev.M[g] for g in range(len(ev.grupos))]
+        nueva = _milp_lineal(ev, coef)
+        if nueva is None:
+            break
+        f = (R0 + sum(ev.R[g][s] for g, s in enumerate(nueva))) - lam * (
+            M0 + sum(ev.M[g][s] for g, s in enumerate(nueva)))
+        sol = nueva
+        if f <= 1e-9 * ev.base["R"]:
+            break
+    return sol
 
 
 # ----------------------------------------------------------------------------
@@ -273,9 +410,9 @@ def resumen(nombre, ind, base, segundos):
     }
 
 
-def correr(df, objetivo="revenue", wpi_max=0.05, wpi_min=None, semilla=42):
+def correr(df, objetivo="revenue", wpi_max=0.05, wpi_min=None, semilla=42, restricciones=None):
     grupos, base = preparar_escenarios(df)
-    ev = Evaluador(grupos, base, wpi_max, wpi_min)
+    ev = Evaluador(grupos, base, wpi_max, wpi_min, **(restricciones or {}))
     filas = []
 
     # Chequeo de factibilidad: rango de WPI alcanzable
@@ -289,8 +426,10 @@ def correr(df, objetivo="revenue", wpi_max=0.05, wpi_min=None, semilla=42):
     t = time.time(); s_g = greedy(ev, objetivo)
     filas.append(resumen("Greedy", ev.indicadores(s_g), base, time.time() - t))
 
-    t = time.time(); s_ag, hist = algoritmo_genetico(ev, objetivo, semilla=semilla, sol_inicial=s_g)
+    t = time.time(); _, s_ag, hist = resolver(ev, objetivo, semilla)
     filas.append(resumen("Algoritmo genetico", ev.indicadores(s_ag), base, time.time() - t))
+    if not ev.factible(s_ag):
+        print("Aviso: el algoritmo genetico no encontro una solucion que cumpla todas las restricciones.")
 
     t = time.time(); s_ex = milp_exacto(ev, objetivo)
     if s_ex is not None:
@@ -308,20 +447,23 @@ def correr(df, objetivo="revenue", wpi_max=0.05, wpi_min=None, semilla=42):
 # 7. Exportar portafolios para la simulacion Monte Carlo
 # ----------------------------------------------------------------------------
 def exportar_portafolios(df, wpi_max=0.05, top_k=10, semilla=42,
-                         salida="portafolios_montecarlo.csv"):
+                         salida="portafolios_montecarlo.csv", wpi_min=None,
+                         restricciones=None, wpi_grupo_max=None, escenario_fijo=None,
+                         usar_exacto=True):
     """Genera un CSV en formato largo: un renglon por portafolio y grupo, con el
     escenario e id_optimizacion elegidos. Incluye el caso base (escenario sin
     cambio no existe en todos los grupos, asi que el caso base se marca con
     escenario = BASE y se simula con precio_base y volumen_base)."""
     grupos, base = preparar_escenarios(df)
-    ev = Evaluador(grupos, base, wpi_max)
+    grupos, _ = filtrar_grupos(grupos, wpi_grupo_max, escenario_fijo)
+    ev = Evaluador(grupos, base, wpi_max, wpi_min, **(restricciones or {}))
     tiene_id = COL_ID_OPT in grupos[0].columns
     filas, resumen_port = [], []
 
     def agregar(nombre, objetivo, sol):
         ind = ev.indicadores(sol)
         resumen_port.append({"portafolio": nombre, "objetivo": objetivo,
-                             "factible": ev.violacion(ind["WPI"]) == 0,
+                             "factible": ev.factible(sol),
                              **resumen(nombre, ind, base, 0)})
         for g, s in zip(grupos, sol):
             terr, cat = g["grupo"].iloc[0].split("|")
@@ -334,10 +476,15 @@ def exportar_portafolios(df, wpi_max=0.05, top_k=10, semilla=42,
         s_g = greedy(ev, obj)
         algoritmo_genetico(ev, obj, semilla=semilla, sol_inicial=s_g)
         pob = algoritmo_genetico.poblacion_final
+        candidatos = [busqueda_local(ev, obj, pob[0])] + [list(x) for x in pob]
+        if usar_exacto:
+            s_ex = milp_exacto(ev, obj)
+            if s_ex is not None and ev.fitness(s_ex, obj)[0] > ev.fitness(candidatos[0], obj)[0]:
+                candidatos.insert(0, s_ex)
         vistos, k = set(), 0
-        for ind in pob:
+        for ind in candidatos:
             t = tuple(int(v) for v in ind)
-            if t in vistos or ev.violacion(ev.indicadores(t)["WPI"]) > 0:
+            if t in vistos or not ev.factible(t):
                 continue
             vistos.add(t)
             k += 1
@@ -365,16 +512,24 @@ if __name__ == "__main__":
     ap.add_argument("--wpi_max", type=float, default=0.05)
     ap.add_argument("--wpi_min", type=float, default=None)
     ap.add_argument("--semilla", type=int, default=42)
+    ap.add_argument("--vol_min", type=float, default=None,
+                    help="Cambio minimo de Volume vs base, ej. -0.02")
+    ap.add_argument("--rev_min", type=float, default=None,
+                    help="Cambio minimo de Revenue vs base, ej. 0.01")
+    ap.add_argument("--vs_min", type=float, default=None,
+                    help="Cambio minimo de Value Share vs base en fraccion, ej. 0.0005 = +0.05 pp")
     ap.add_argument("--exportar", action="store_true",
                     help="Guarda los mejores portafolios de los 3 objetivos para Monte Carlo")
     ap.add_argument("--top_k", type=int, default=10)
     a = ap.parse_args()
 
     df = pd.read_csv(a.csv)
+    restr = {"vol_min": a.vol_min, "rev_min": a.rev_min, "vs_min": a.vs_min}
     if a.exportar:
-        exportar_portafolios(df, a.wpi_max, a.top_k, a.semilla)
+        exportar_portafolios(df, a.wpi_max, a.top_k, a.semilla, wpi_min=a.wpi_min,
+                             restricciones=restr)
         raise SystemExit(0)
-    tabla, seleccion, _ = correr(df, a.objetivo, a.wpi_max, a.wpi_min, a.semilla)
+    tabla, seleccion, _ = correr(df, a.objetivo, a.wpi_max, a.wpi_min, a.semilla, restr)
     if tabla is None:
         raise SystemExit(1)
     print(tabla.to_string(index=False))
